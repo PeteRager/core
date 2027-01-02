@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from .favorites import SonosFavorites
     from .household_coordinator import SonosHouseholdCoordinator
     from .media import SonosMedia
-    from .speaker import SonosSpeaker
+    from .speaker import SonosHiddenSpeaker, SonosSpeaker
 
 UID_PREFIX = "RINCON_"
 UID_POSTFIX = "01400"
@@ -162,6 +162,8 @@ class SonosData:
     """Storage class for platform global data."""
 
     discovered: OrderedDict[str, SonosSpeaker] = field(default_factory=OrderedDict)
+    # Battery powered hidden speakers, kept apart from the playable ones
+    hidden: dict[str, SonosHiddenSpeaker] = field(default_factory=dict)
     favorites: dict[str, SonosFavorites] = field(default_factory=dict)
     alarms: dict[str, SonosAlarms] = field(default_factory=dict)
     topology_condition: asyncio.Condition = field(default_factory=asyncio.Condition)

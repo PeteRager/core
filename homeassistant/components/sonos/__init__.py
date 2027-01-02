@@ -19,7 +19,7 @@ from soco import events_asyncio, zonegroupstate
 import soco.config as soco_config
 from soco.core import SoCo, soco_reset
 from soco.events_base import Event as SonosEvent, SubscriptionBase
-from soco.exceptions import SoCoException
+from soco.exceptions import NotSupportedException, SoCoException
 
 from homeassistant import config_entries
 from homeassistant.components import ssdp
@@ -66,7 +66,7 @@ from .helpers import (
     sync_get_visible_zones,
 )
 from .services import async_setup_services
-from .speaker import SonosSpeaker
+from .speaker import SonosHiddenSpeaker, SonosSpeaker
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -199,6 +199,8 @@ class SonosDiscoveryManager:
         self.discovery_lock = asyncio.Lock()
         self.creation_lock = asyncio.Lock()
         self._known_invisible: set[SoCo] = set()
+        # Hidden speakers to retry when they are discovered again
+        self._hidden_retry: dict[str, SoCo] = {}
         self._manual_config_required = bool(hosts)
         self._stop_event = threading.Event()
 
@@ -348,13 +350,17 @@ class SonosDiscoveryManager:
                     continue
                 zones_to_add.add(zone)
 
-            if not zones_to_add:
-                return
+            if zones_to_add:
+                self.hass.async_create_task(
+                    self.async_add_speakers(zones_to_add, subscription, soco.uid),
+                    eager_start=True,
+                )
 
-            self.hass.async_create_task(
-                self.async_add_speakers(zones_to_add, subscription, soco.uid),
-                eager_start=True,
-            )
+            if self._known_invisible:
+                self.hass.async_create_task(
+                    self.async_add_hidden_speakers(self._known_invisible),
+                    eager_start=True,
+                )
 
         async def async_subscription_failed(now: dt.datetime) -> None:
             """Fallback logic if the subscription callback never arrives."""
@@ -466,6 +472,43 @@ class SonosDiscoveryManager:
 
         async with self.creation_lock:
             await self.hass.async_add_executor_job(_add_speakers)
+
+    async def async_add_hidden_speakers(self, socos: set[SoCo]) -> None:
+        """Monitor the battery of hidden speakers, like half of a stereo pair."""
+        for soco in socos:
+            async with self.creation_lock:
+                uid = soco.uid
+                if (
+                    self._stop_event.is_set()
+                    or uid in self.data.discovered
+                    or uid in self.data.hidden
+                    or self.is_device_disabled(uid)
+                ):
+                    continue
+                speaker = await self.hass.async_add_executor_job(
+                    self._create_hidden_speaker, soco
+                )
+                if speaker and not self._stop_event.is_set():
+                    self.data.hidden[uid] = speaker
+                    speaker.async_setup_battery()
+
+    def _create_hidden_speaker(self, soco: SoCo) -> SonosHiddenSpeaker | None:
+        """Return a hidden speaker if it has a battery."""
+        try:
+            if not (battery_info := soco.get_battery_info()):
+                return None
+            speaker_info = soco.get_speaker_info(True, timeout=7)
+            speaker = SonosHiddenSpeaker(
+                self.hass, self.entry, soco, speaker_info, None
+            )
+        except NotSupportedException:
+            return None
+        except (OSError, SoCoException, Timeout) as ex:
+            _LOGGER.debug("Could not get battery info from %s: %s", soco, ex)
+            self._hidden_retry[soco.uid] = soco
+            return None
+        speaker.battery_info = battery_info
+        return speaker
 
     def _add_speaker(
         self, soco: SoCo, zone_group_state_sub: SubscriptionBase | None
@@ -735,6 +778,12 @@ class SonosDiscoveryManager:
             _LOGGER.debug("Ignoring device: %s", info)
             return
         if self.is_device_invisible(discovered_ip):
+            if soco := self._hidden_retry.pop(uid, None):
+                self.entry.async_create_background_task(
+                    self.hass,
+                    self.async_add_hidden_speakers({soco}),
+                    "sonos-add_hidden_speaker",
+                )
             return
 
         if boot_seqnum:
@@ -808,7 +857,8 @@ async def async_remove_config_entry_device(
     hass: HomeAssistant, config_entry: SonosConfigEntry, device_entry: dr.AnyDeviceEntry
 ) -> bool:
     """Remove Sonos config entry from a device."""
-    known_devices = config_entry.runtime_data.discovered.keys()
+    data = config_entry.runtime_data
+    known_devices = data.discovered.keys() | data.hidden.keys()
     for identifier in device_entry.identifiers:
         if identifier[0] != DOMAIN:
             continue

@@ -7,7 +7,7 @@ import datetime as dt
 from functools import partial
 import logging
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
 
 import defusedxml.ElementTree as ET
 from soco.core import SoCo
@@ -263,7 +263,9 @@ class SonosSpeaker:
             _LOGGER.debug("No battery available for %s", self.zone_name)
         else:
             has_battery = True
-            dispatcher_send(self.hass, SONOS_CREATE_BATTERY, self)
+            # A formerly hidden speaker already has its battery entities
+            if self.uid not in self.data.hidden:
+                dispatcher_send(self.hass, SONOS_CREATE_BATTERY, self)
 
         if (mic_enabled := self.soco.mic_enabled) is not None:
             self.mic_enabled = mic_enabled
@@ -1470,3 +1472,33 @@ class SonosSpeaker:
         "RenderingControl": async_update_volume,
         "ZoneGroupTopology": async_update_groups,
     }
+
+
+class SonosHiddenSpeaker(SonosSpeaker):
+    """A hidden speaker, like half of a stereo pair, only used for its battery."""
+
+    @callback
+    def async_setup_battery(self) -> None:
+        """Create the battery entities and start polling."""
+        self._battery_poll_timer = async_track_time_interval(
+            self.hass, self.async_poll_battery, BATTERY_SCAN_INTERVAL
+        )
+        self.config_entry.async_on_unload(self.async_shutdown)
+        async_dispatcher_send(self.hass, SONOS_CREATE_BATTERY, self)
+
+    @override
+    async def async_poll_battery(self, now: dt.datetime | None = None) -> None:
+        """Poll the battery, which is also the only availability check."""
+        if self.device_disabled:
+            return
+
+        try:
+            self.battery_info = await self.hass.async_add_executor_job(
+                self.fetch_battery_info
+            )
+        except SonosUpdateError as err:
+            _LOGGER.debug("Could not poll battery info: %s", err)
+            self.available = False
+        else:
+            self.available = True
+        self.async_write_entity_states()
