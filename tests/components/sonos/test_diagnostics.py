@@ -1,5 +1,8 @@
 """Tests for the diagnostics data provided by the Sonos integration."""
 
+from collections.abc import Callable, Coroutine
+from typing import Any
+
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 from pytest_homeassistant.components.diagnostics import (
@@ -66,6 +69,32 @@ async def test_diagnostics_device(
             "sonos_group_entities",
         )
     )
+
+
+async def test_diagnostics_hidden_speaker(
+    hass: HomeAssistant,
+    hass_client: ClientSessionGenerator,
+    device_registry: DeviceRegistry,
+    async_setup_sonos: Callable[[], Coroutine[Any, Any, None]],
+    config_entry: MockConfigEntry,
+    hidden_soco: MockSoCo,
+) -> None:
+    """Test diagnostics include the battery of a hidden speaker."""
+    await async_setup_sonos()
+    device_entry = device_registry.async_get_device_by_identifier(
+        (DOMAIN, hidden_soco.uid), config_entry.entry_id
+    )
+    assert device_entry is not None
+
+    device_result = await get_diagnostics_for_device(
+        hass, hass_client, config_entry, device_entry
+    )
+    entry_result = await get_diagnostics_for_config_entry(
+        hass, hass_client, config_entry
+    )
+
+    assert device_result["battery_info"]["Level"] == 100
+    assert entry_result["hidden"] == {hidden_soco.uid: device_result}
 
 
 async def test_diagnostics_disabled_device(

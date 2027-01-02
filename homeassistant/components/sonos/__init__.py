@@ -492,6 +492,18 @@ class SonosDiscoveryManager:
                     self.data.hidden[uid] = speaker
                     speaker.async_setup_battery()
 
+    @callback
+    def _async_retry_hidden_speakers(self, uids: list[str]) -> None:
+        """Try again to set up hidden speakers that could not be reached."""
+        if socos := {
+            soco for uid in uids if (soco := self._hidden_retry.pop(uid, None))
+        }:
+            self.entry.async_create_background_task(
+                self.hass,
+                self.async_add_hidden_speakers(socos),
+                "sonos-retry_hidden_speakers",
+            )
+
     def _create_hidden_speaker(self, soco: SoCo) -> SonosHiddenSpeaker | None:
         """Return a hidden speaker if it has a battery."""
         try:
@@ -679,6 +691,9 @@ class SonosDiscoveryManager:
                         "Manual poll to %s failed, keeping unavailable", ip_addr
                     )
 
+        # Without discovery, this is the only chance to retry hidden speakers
+        self._async_retry_hidden_speakers(list(self._hidden_retry))
+
         self.data.hosts_heartbeat = async_call_later(
             self.hass, DISCOVERY_INTERVAL.total_seconds(), self.async_poll_manual_hosts
         )
@@ -778,12 +793,7 @@ class SonosDiscoveryManager:
             _LOGGER.debug("Ignoring device: %s", info)
             return
         if self.is_device_invisible(discovered_ip):
-            if soco := self._hidden_retry.pop(uid, None):
-                self.entry.async_create_background_task(
-                    self.hass,
-                    self.async_add_hidden_speakers({soco}),
-                    "sonos-add_hidden_speaker",
-                )
+            self._async_retry_hidden_speakers([uid])
             return
 
         if boot_seqnum:

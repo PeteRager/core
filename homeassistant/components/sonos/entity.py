@@ -7,12 +7,18 @@ from typing import override
 
 from soco.core import SoCo
 
+from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import Entity
 
-from .const import DOMAIN, SONOS_FALLBACK_POLL, SONOS_STATE_UPDATED
+from .const import (
+    DOMAIN,
+    SONOS_FALLBACK_POLL,
+    SONOS_SPEAKER_REPLACED,
+    SONOS_STATE_UPDATED,
+)
 from .exception import SonosUpdateError
 from .helpers import SonosConfigEntry
 from .speaker import SonosSpeaker
@@ -52,6 +58,23 @@ class SonosEntity(Entity):
                 self.async_write_ha_state,
             )
         )
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{SONOS_SPEAKER_REPLACED}-{self.soco.uid}",
+                self.async_speaker_replaced,
+            )
+        )
+
+    @callback
+    def async_speaker_replaced(self, speaker: SonosSpeaker) -> None:
+        """Switch to the speaker that took over from a hidden one."""
+        assert self.unique_id
+        self.speaker = speaker
+        self.config_entry.runtime_data.unique_id_speaker_mappings[self.unique_id] = (
+            speaker
+        )
+        self.async_write_ha_state()
 
     @override
     async def async_will_remove_from_hass(self) -> None:

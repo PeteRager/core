@@ -42,6 +42,17 @@ SPEAKER_DIAGNOSTIC_ATTRIBUTES = (
     "_last_activity",
     "_last_event_cache",
 )
+HIDDEN_SPEAKER_DIAGNOSTIC_ATTRIBUTES = (
+    "available",
+    "battery_info",
+    "hardware_version",
+    "household_id",
+    "model_name",
+    "model_number",
+    "software_version",
+    "version",
+    "zone_name",
+)
 TO_REDACT = {"third_party_media_servers_x"}
 
 
@@ -64,6 +75,10 @@ async def async_get_config_entry_diagnostics(
                 )
             else:
                 payload[section][key] = value
+    payload["hidden"] = {
+        uid: _hidden_speaker_info(speaker)
+        for uid, speaker in config_entry.runtime_data.hidden.items()
+    }
     return async_redact_data(payload, TO_REDACT)
 
 
@@ -78,12 +93,23 @@ async def async_get_device_diagnostics(
     if uid is None:
         return {}
 
+    if hidden := config_entry.runtime_data.hidden.get(uid):
+        return async_redact_data(_hidden_speaker_info(hidden), TO_REDACT)
+
     if (speaker := config_entry.runtime_data.discovered.get(uid)) is None:
         return {}
 
     return async_redact_data(
         await async_generate_speaker_info(hass, config_entry, speaker), TO_REDACT
     )
+
+
+def _hidden_speaker_info(speaker: SonosSpeaker) -> dict[str, Any]:
+    """Generate the diagnostic payload for a hidden speaker."""
+    return {
+        attrib: getattr(speaker, attrib)
+        for attrib in HIDDEN_SPEAKER_DIAGNOSTIC_ATTRIBUTES
+    }
 
 
 async def async_generate_media_info(

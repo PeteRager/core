@@ -55,6 +55,7 @@ from .const import (
     SONOS_REBOOTED,
     SONOS_SPEAKER_ACTIVITY,
     SONOS_SPEAKER_ADDED,
+    SONOS_SPEAKER_REPLACED,
     SONOS_STATE_PLAYING,
     SONOS_STATE_TRANSITIONING,
     SONOS_STATE_UPDATED,
@@ -208,6 +209,15 @@ class SonosSpeaker:
         dispatches: list[tuple[Any, ...]],
     ) -> None:
         """Complete setup in async context."""
+        # Take over the battery entities of a formerly hidden speaker
+        if hidden := self.data.hidden.pop(self.uid, None):
+            hidden.async_shutdown()
+            has_battery = True
+            self.battery_info = self.battery_info or hidden.battery_info
+            async_dispatcher_send(
+                self.hass, f"{SONOS_SPEAKER_REPLACED}-{self.uid}", self
+            )
+
         # Battery events can be infrequent, polling is still necessary
         if has_battery:
             self._battery_poll_timer = async_track_time_interval(

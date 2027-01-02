@@ -91,6 +91,8 @@
     'discovery_known': list([
       'RINCON_test',
     ]),
+    'hidden': dict({
+    }),
   })
 # ---
 # name: test_diagnostics_device

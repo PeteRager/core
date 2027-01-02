@@ -14,7 +14,11 @@ from soco.exceptions import NotSupportedException
 from homeassistant.components.sensor import SCAN_INTERVAL
 from homeassistant.components.sonos import DOMAIN
 from homeassistant.components.sonos.binary_sensor import ATTR_BATTERY_POWER_SOURCE
-from homeassistant.components.sonos.const import BATTERY_SCAN_INTERVAL, UPNP_ST
+from homeassistant.components.sonos.const import (
+    BATTERY_SCAN_INTERVAL,
+    DISCOVERY_INTERVAL,
+    UPNP_ST,
+)
 from homeassistant.components.sonos.sensor import (
     HA_POWER_SOURCE_BATTERY,
     HA_POWER_SOURCE_CHARGING_BASE,
@@ -40,7 +44,7 @@ from homeassistant.helpers.service_info.ssdp import ATTR_UPNP_UDN, SsdpServiceIn
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
-from .conftest import MockSoCo, SoCoMockFactory, SonosMockEvent
+from .conftest import MockSoCo, SoCoMockFactory, SonosMockEvent, SonosMockSubscribe
 
 
 async def test_entity_registry_unsupported(
@@ -345,14 +349,6 @@ async def test_favorites_sensor(
         await hass.async_block_till_done(wait_background_tasks=True)
 
 
-@pytest.fixture(name="hidden_soco")
-def hidden_soco_fixture(soco_factory: SoCoMockFactory, soco: MockSoCo) -> MockSoCo:
-    """Create a hidden speaker, like the second half of a stereo pair."""
-    hidden_soco = soco_factory.cache_mock(MockSoCo(), "192.168.42.3", "Zone A")
-    soco_factory.mock_zones = True
-    return hidden_soco
-
-
 def _battery_entity_id(entity_registry: er.EntityRegistry, uid: str) -> str | None:
     return entity_registry.async_get_entity_id(
         Platform.SENSOR, DOMAIN, f"{uid}-battery"
@@ -477,10 +473,40 @@ async def test_hidden_speaker_retried_on_discovery(
     assert hass.states.get(battery).state == "100"
 
 
+async def test_hidden_speaker_retried_by_manual_hosts_poll(
+    hass: HomeAssistant,
+    soco: MockSoCo,
+    hidden_soco: MockSoCo,
+    entity_registry: er.EntityRegistry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test the manual hosts poll retries an unreachable hidden speaker."""
+    hidden_soco.get_battery_info.side_effect = ConnectionError
+    assert await async_setup_component(
+        hass, DOMAIN, {DOMAIN: {"media_player": {"hosts": [soco.ip_address]}}}
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+    # Run the subscription fallbacks now, as they would otherwise retry as well
+    freezer.tick(1)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    hidden_soco.get_battery_info.assert_called()
+    assert _battery_entity_id(entity_registry, hidden_soco.uid) is None
+
+    hidden_soco.get_battery_info.side_effect = None
+    freezer.tick(DISCOVERY_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    battery = _battery_entity_id(entity_registry, hidden_soco.uid)
+    assert hass.states.get(battery).state == "100"
+
+
 async def test_hidden_speaker_disabled(
     hass: HomeAssistant,
     async_setup_sonos: Callable[[], Coroutine[Any, Any, None]],
     config_entry: MockConfigEntry,
+    soco: MockSoCo,
     hidden_soco: MockSoCo,
     fire_zgs_event: Callable[[], Coroutine[Any, Any, None]],
     device_registry: dr.DeviceRegistry,
@@ -502,9 +528,14 @@ async def test_hidden_speaker_disabled(
     await hass.async_block_till_done(wait_background_tasks=True)
     hidden_soco.get_battery_info.assert_not_called()
 
+    # The mock subscription only waits for its first callback
+    soco.zoneGroupTopology.subscribe.return_value = SonosMockSubscribe(soco.ip_address)
+    soco.get_battery_info.reset_mock()
     await hass.config_entries.async_reload(config_entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
     await fire_zgs_event()
+
+    soco.get_battery_info.assert_called()
     hidden_soco.get_battery_info.assert_not_called()
 
 
@@ -516,10 +547,15 @@ async def test_hidden_speaker_becomes_visible(
     hidden_soco: MockSoCo,
     discover: MagicMock,
     entity_registry: er.EntityRegistry,
+    freezer: FrozenDateTimeFactory,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test an unpaired speaker is fully set up and keeps its battery entities."""
+    """Test an unpaired speaker is fully set up and takes over its battery entities."""
     await async_setup_sonos()
+    hidden_soco.get_battery_info.return_value = {
+        "Level": 40,
+        "PowerSource": "BATTERY",
+    }
 
     new_soco = soco_factory.cache_mock(MockSoCo(), "192.168.42.4", "Zone B")
     with patch.object(
@@ -530,11 +566,26 @@ async def test_hidden_speaker_becomes_visible(
     ):
         ssdp_callback = discover.call_args.args[1]
         ssdp_callback(_discovery_info(new_soco), SsdpChange.ALIVE)
+        service = new_soco.zoneGroupTopology
+        sub_callback = (
+            await service.subscribe.return_value.wait_for_callback_to_be_set()
+        )
+        sub_callback(SonosMockEvent(new_soco, service, {}))
         await hass.async_block_till_done(wait_background_tasks=True)
 
     assert entity_registry.async_get_entity_id(
         Platform.MEDIA_PLAYER, DOMAIN, hidden_soco.uid
     )
     battery = _battery_entity_id(entity_registry, hidden_soco.uid)
-    assert hass.states.get(battery).state == "100"
+    assert hass.states.get(battery).state == "40"
     assert "does not generate unique IDs" not in caplog.text
+
+    hidden_soco.get_battery_info.return_value = {
+        "Level": 30,
+        "PowerSource": "BATTERY",
+    }
+    freezer.tick(BATTERY_SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.states.get(battery).state == "30"

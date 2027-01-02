@@ -405,6 +405,14 @@ def soco_fixture(soco_factory):
     return soco_factory.get_mock()
 
 
+@pytest.fixture(name="hidden_soco")
+def hidden_soco_fixture(soco_factory: SoCoMockFactory, soco: MockSoCo) -> MockSoCo:
+    """Create a hidden speaker, like the second half of a stereo pair."""
+    hidden_soco = soco_factory.cache_mock(MockSoCo(), "192.168.42.3", "Zone A")
+    soco_factory.mock_zones = True
+    return hidden_soco
+
+
 @pytest.fixture(autouse=True)
 def silent_ssdp_scanner() -> Generator[None]:
     """Start SSDP component and get Scanner, prevent actual SSDP traffic."""
